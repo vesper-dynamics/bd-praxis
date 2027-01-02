@@ -6,7 +6,7 @@ Task owns the goal, constraints, active suffix and execution ledger. The host su
 
 `Task::progress` reports a typed, zero-based view. A proposed step has no current execution. A receipt exists only after the host returns the actual submission and exit code. Staging and submission in flight belong to the host. Recorded work can be failed, executed, exit-zero only, contradicted, inconclusive or verified. A skipped step remains unresolved.
 
-A failed automatic check keeps the current step in focus. If the process exited zero, an independent follow-up check and explicit confirmation can advance that attempt once. Later evidence against a completed step removes the completion claim. Reopening invalidates proof for the affected suffix. Use `current` before relying on an old receipt.
+A failed automatic check keeps the current step in focus. If the process exited zero, an independent follow-up check and explicit confirmation can advance that attempt once. Later evidence against a completed step removes the completion claim. Reopening invalidates proof for the affected suffix. Use `is_current` before relying on an old receipt.
 
 ## Evidence priority
 

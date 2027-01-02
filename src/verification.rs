@@ -1,6 +1,6 @@
 //! Verification refers to one execution, never whichever step now has the
 //! same position. A local comparison can reopen a claim but cannot confirm it.
-use super::{FileCheck, Receipt, ReceiptIndex, Step, Task, Verdict};
+use super::{Error, FileCheck, Receipt, ReceiptIndex, Step, Task, Verdict};
 
 /// Current evidence for one step, independent of display text and prior revisions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
@@ -22,6 +22,22 @@ pub enum StepProgress {
     Contradicted,
     /// The evidence was insufficient to decide.
     Inconclusive,
+}
+
+impl StepProgress {
+    /// Short display label. Match the variants for logic.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Proposed => "pending",
+            Self::Skipped => "skipped",
+            Self::Failed => "failed",
+            Self::Executed => "executed",
+            Self::ExitZeroOnly => "ok",
+            Self::Verified => "verified",
+            Self::Contradicted => "contradicted",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
 }
 
 /// The highest-priority open evidence question among attempted or skipped
@@ -78,7 +94,7 @@ impl Task {
     /// An active failed attempt takes precedence over a pending plan position.
     pub fn progress(&self, step: usize) -> Option<StepProgress> {
         self.steps.get(step)?;
-        if self.skipped(step) {
+        if self.is_skipped(step) {
             return Some(StepProgress::Skipped);
         }
         let Some(receipt) = self.attempt(step) else {
@@ -114,16 +130,13 @@ impl Task {
     }
 
     /// Look up a one-based execution number, including historical attempts.
-    pub fn execution(&self, number: usize) -> Result<&Receipt, &'static str> {
-        number
-            .checked_sub(1)
-            .and_then(|index| self.receipts.get(index))
-            .ok_or("unknown execution")
+    pub fn execution(&self, number: usize) -> Option<&Receipt> {
+        self.receipts.get(number.checked_sub(1)?)
     }
 
     /// Check whether a receipt from this task represents current work.
-    pub fn current(&self, r: &Receipt) -> bool {
-        if self.execution(r.execution).ok() != Some(r) {
+    pub fn is_current(&self, r: &Receipt) -> bool {
+        if self.execution(r.execution) != Some(r) {
             return false;
         }
         if r.exit != 0 || self.active_failure.map(ReceiptIndex::number) == Some(r.execution) {
@@ -140,24 +153,19 @@ impl Task {
     }
 
     /// Only a current, successful execution may receive a filesystem result.
-    pub fn check_target(&self, number: usize) -> Result<&Receipt, &'static str> {
-        let r = self.execution(number)?;
-        if !self.current(r) {
-            return Err("execution belongs to an earlier attempt");
+    pub fn check_target(&self, number: usize) -> Result<&Receipt, Error> {
+        let r = self.execution(number).ok_or(Error::UnknownExecution)?;
+        if !self.is_current(r) {
+            return Err(Error::Superseded);
         }
         if r.exit != 0 {
-            return Err("cannot verify a failed execution");
+            return Err(Error::CheckAfterFailure);
         }
         Ok(r)
     }
 
-    /// Attach a check to the latest execution if it is still eligible.
-    pub fn file_result(&mut self, check: FileCheck) -> Result<(), &'static str> {
-        self.file_result_for(self.receipts.len(), check)
-    }
-
-    /// Record a narrow check. Contradicting a previous confirmation reopens it.
-    pub fn file_result_for(&mut self, number: usize, check: FileCheck) -> Result<(), &'static str> {
+    /// Record a narrow check for one current execution. Contradicting a previous confirmation reopens it.
+    pub fn file_result(&mut self, number: usize, check: FileCheck) -> Result<(), Error> {
         self.check_target(number)?;
         let r = &mut self.receipts[number - 1];
         r.file_check = Some(check);
@@ -170,20 +178,20 @@ impl Task {
     }
 
     /// A direct human observation is allowed. Model prose never calls this API.
-    pub fn attest(&mut self, execution: usize, verdict: Verdict) -> Result<(), &'static str> {
-        let r = self.execution(execution)?;
-        if !self.current(r) {
-            return Err("execution belongs to a reopened step");
+    pub fn attest(&mut self, execution: usize, verdict: Verdict) -> Result<(), Error> {
+        let r = self.execution(execution).ok_or(Error::UnknownExecution)?;
+        if !self.is_current(r) {
+            return Err(Error::Reopened);
         }
         let note = match &verdict {
-            Verdict::Unverified | Verdict::ExitZero => return Err("missing verdict"),
+            Verdict::Unverified | Verdict::ExitZero => return Err(Error::MissingVerdict),
             Verdict::Confirmed(s) | Verdict::Contradicted(s) | Verdict::Inconclusive(s) => s,
         };
         if note.trim().is_empty() || note.len() > 512 {
-            return Err("an observation is required");
+            return Err(Error::InvalidObservation);
         }
         if r.exit != 0 && matches!(verdict, Verdict::Confirmed(_)) {
-            return Err("cannot confirm failed execution");
+            return Err(Error::ConfirmAfterFailure);
         }
         // A later independent check can settle a zero-exit attempt whose
         // automatic check failed. Advance once, without running it again.

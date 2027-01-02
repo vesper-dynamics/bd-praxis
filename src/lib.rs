@@ -5,23 +5,27 @@
 //! from that host and never runs a command, chooses a model or opens a file.
 //!
 //! ```
-//! use bd_praxis::{Check,Task,Step,State,Verdict};
+//! use bd_praxis::{Check, Outcome, State, Step, Task, Verdict};
 //! let step = Step { title:"Check".into(), command:"pwd".into(), verify:"Confirm directory".into(), check:Check::ExitZero };
 //! let mut task = Task::new("Inspect the workspace",vec![step])?;
-//! task.record("pwd -P".into(),0)?;
+//! task.record("pwd -P".into(), Outcome::exited(0))?;
 //! assert_eq!(task.state(), State::AwaitingVerification);
 //! task.attest(1,Verdict::Confirmed("Correct directory".into()))?;
 //! assert_eq!(task.state(), State::Verified);
-//! # Ok::<(), &'static str>(())
+//! # Ok::<(), bd_praxis::Error>(())
 //! ```
+//!
+//! [`Step`] positions are zero-based everywhere. Execution numbers are
+//! one-based within a task, as [`Receipt::execution`] reports them.
 #![deny(missing_docs)]
 
-mod verification;
-
+mod error;
 mod model;
 mod revision;
+mod verification;
 
-pub use model::{Check, FileCheck, Receipt, State, Step, Verdict};
+pub use error::Error;
+pub use model::{Check, FileCheck, Outcome, ProofCounts, Receipt, State, Step, Verdict};
 pub use verification::{EvidenceGap, StepProgress};
 
 /// Keep zero-based storage positions separate from one-based execution
@@ -63,39 +67,39 @@ pub struct Task {
 impl Step {
     /// Validate one step before staging or installing it. CRLF represents
     /// one line break. A lone carriage return cannot move a terminal cursor.
-    pub fn normalize(&mut self) -> Result<(), &'static str> {
+    pub fn normalize(&mut self) -> Result<(), Error> {
         fn forbidden(c: char) -> bool {
             c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
         }
         if self.title.trim().is_empty() || self.title.len() > 200 {
-            return Err("step title must be 1–200 bytes");
+            return Err(Error::InvalidTitle);
         }
         if self.title.chars().any(forbidden) {
-            return Err("step title contains control characters");
+            return Err(Error::TitleControls);
         }
         if self.verify.trim().is_empty() || self.verify.len() > 512 {
-            return Err("step verification must be 1–512 bytes");
+            return Err(Error::InvalidVerification);
         }
         if self.verify.chars().any(forbidden) {
-            return Err("step verification contains control characters");
+            return Err(Error::VerificationControls);
         }
         if self.command.contains('\r') {
             self.command = self.command.replace("\r\n", "\n");
         }
         if self.command.trim().is_empty() || self.command.len() > 4096 {
-            return Err("step command must be 1–4096 bytes");
+            return Err(Error::InvalidCommand);
         }
         if self
             .command
             .chars()
             .any(|c| !matches!(c, '\n' | '\t') && forbidden(c))
         {
-            return Err("step command contains forbidden control characters");
+            return Err(Error::CommandControls);
         }
         if self.command.split('\n').count() > 32 {
-            return Err("step command exceeds 32 lines");
+            return Err(Error::TooManyLines);
         }
-        let check_str = |s: &str, max: usize, err: &'static str| {
+        let check_str = |s: &str, max: usize, err: Error| {
             if s.trim().is_empty() || s.len() > max || s.chars().any(forbidden) {
                 Err(err)
             } else {
@@ -108,26 +112,26 @@ impl Step {
             | Check::Cwd { path }
             | Check::File { path }
             | Check::Executable { path } => {
-                check_str(path, 512, "invalid check path")?;
+                check_str(path, 512, Error::InvalidCheckPath)?;
             }
             Check::FileExact {
                 path,
                 text,
                 executable,
             } => {
-                check_str(path, 512, "invalid check path")?;
+                check_str(path, 512, Error::InvalidCheckPath)?;
                 if text.len() > 4096
                     || (*executable && text.is_empty())
                     || text
                         .chars()
                         .any(|c| !matches!(c, '\n' | '\t') && forbidden(c))
                 {
-                    return Err("invalid exact file contents");
+                    return Err(Error::InvalidExactContents);
                 }
             }
             Check::FileContains { path, text } => {
-                check_str(path, 512, "invalid check path")?;
-                check_str(text, 512, "invalid check text")?;
+                check_str(path, 512, Error::InvalidCheckPath)?;
+                check_str(text, 512, Error::InvalidCheckText)?;
             }
             Check::EnvSet { name } => {
                 if name.is_empty()
@@ -135,7 +139,7 @@ impl Step {
                     || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
                     || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 {
-                    return Err("invalid check variable name");
+                    return Err(Error::InvalidVariableName);
                 }
             }
         }
@@ -143,19 +147,19 @@ impl Step {
     }
 }
 
-fn validate(steps: &mut [Step]) -> Result<(), &'static str> {
+fn validate(steps: &mut [Step]) -> Result<(), Error> {
     if steps.is_empty() || steps.len() > 32 {
-        return Err("expected 1–32 steps");
+        return Err(Error::InvalidStepCount);
     }
     steps.iter_mut().try_for_each(Step::normalize)
 }
 
 impl Task {
     /// Validate a goal and initial steps before making a task available.
-    pub fn new(goal: &str, mut steps: Vec<Step>) -> Result<Self, &'static str> {
+    pub fn new(goal: &str, mut steps: Vec<Step>) -> Result<Self, Error> {
         validate(&mut steps)?;
         if goal.trim().is_empty() || goal.len() > 4096 {
-            return Err("invalid goal");
+            return Err(Error::InvalidGoal);
         }
         Ok(Self {
             goal: goal.into(),
@@ -182,9 +186,9 @@ impl Task {
     }
     /// Findings are short, human-supplied observations. They survive revisions
     /// but never count as machine proof or authorize an operation.
-    pub fn add_finding(&mut self, note: &str) -> Result<(), &'static str> {
+    pub fn add_finding(&mut self, note: &str) -> Result<(), Error> {
         if note.trim().is_empty() || note.len() > 256 || self.findings.len() >= 32 {
-            return Err("finding must be 1–256 bytes, maximum 32");
+            return Err(Error::InvalidFinding);
         }
         self.findings.push(note.into());
         Ok(())
@@ -195,22 +199,8 @@ impl Task {
     }
 
     /// Whether this step has been explicitly left unresolved.
-    pub fn skipped(&self, index: usize) -> bool {
+    pub fn is_skipped(&self, index: usize) -> bool {
         matches!(self.completed.get(index), Some(None))
-    }
-
-    /// Stable display label for a zero-based step. Use `skipped` for logic.
-    pub fn outcome(&self, index: usize) -> &'static str {
-        match self.progress(index) {
-            Some(StepProgress::Verified) => "verified",
-            Some(StepProgress::ExitZeroOnly) => "ok",
-            Some(StepProgress::Contradicted) => "contradicted",
-            Some(StepProgress::Inconclusive) => "inconclusive",
-            Some(StepProgress::Executed) => "executed",
-            Some(StepProgress::Failed) => "failed",
-            Some(StepProgress::Skipped) => "skipped",
-            _ => "pending",
-        }
     }
 
     /// Current plan, including the completed prefix.
@@ -229,18 +219,17 @@ impl Task {
     pub fn receipts(&self) -> &[Receipt] {
         &self.receipts
     }
-    /// Count of current steps that passed a declarative or manual check vs exit-0 only.
-    pub fn summary_counts(&self) -> (usize, usize) {
-        let mut verified = 0;
-        let mut exit_only = 0;
+    /// Count current steps by the strength of their proof.
+    pub fn proof_counts(&self) -> ProofCounts {
+        let mut counts = ProofCounts::default();
         for id in self.completed.iter().flatten() {
             match self.receipts[id.0].verdict {
-                Verdict::Confirmed(_) => verified += 1,
-                Verdict::ExitZero => exit_only += 1,
+                Verdict::Confirmed(_) => counts.verified += 1,
+                Verdict::ExitZero => counts.exit_only += 1,
                 _ => {}
             }
         }
-        (verified, exit_only)
+        counts
     }
     /// Derive readiness or verification from pause, focus and current proof.
     pub fn state(&self) -> State {
@@ -272,22 +261,27 @@ impl Task {
     }
 
     /// Add a bounded rule and advance the revision on success.
-    pub fn constrain(&mut self, rule: &str) -> Result<(), &'static str> {
+    pub fn constrain(&mut self, rule: &str) -> Result<(), Error> {
         if rule.trim().is_empty() || rule.len() > 512 || self.constraints.len() >= 16 {
-            return Err("invalid constraint or limit reached");
+            return Err(Error::InvalidConstraint);
         }
         self.constraints.push(rule.into());
         self.revision += 1;
         Ok(())
     }
 
-    /// Suspend or resume staging without discarding evidence.
-    pub fn pause(&mut self, paused: bool) {
-        self.paused = paused;
+    /// Suspend staging without discarding evidence.
+    pub fn pause(&mut self) {
+        self.paused = true;
+    }
+
+    /// Resume staging at the same step.
+    pub fn resume(&mut self) {
+        self.paused = false;
     }
 
     /// Advance without proof. A skipped step prevents verification.
-    pub fn skip(&mut self) -> Result<(), &'static str> {
+    pub fn skip(&mut self) -> Result<(), Error> {
         self.ready()?;
         self.prior = None;
         self.active_failure = None;
@@ -297,37 +291,31 @@ impl Task {
     }
 
     /// Reject a paused or exhausted plan before presenting the next step.
-    pub fn ready(&self) -> Result<&Step, &'static str> {
+    pub fn ready(&self) -> Result<&Step, Error> {
         if self.paused {
-            return Err("plan paused");
+            return Err(Error::Paused);
         }
         if self.receipts.len() >= 256 {
-            return Err("receipt limit reached");
+            return Err(Error::ReceiptLimit);
         }
-        self.focus().ok_or("no pending step")
+        self.focus().ok_or(Error::NoPendingStep)
     }
 
-    /// Called only on return from a human-submitted, staged command. Preserve
+    /// Record what the host observed for one human-submitted command. Preserve
     /// edits exactly. A retry creates a new receipt, never overwrites a failure.
-    pub fn record(&mut self, actual: String, exit: u8) -> Result<(), &'static str> {
-        self.record_checked(actual, exit, Verdict::Unverified, None)
-    }
-
-    /// Record a submitted command together with an automatic host check result.
     /// A failed check keeps the step focused even when the process exited 0.
-    pub fn record_checked(
-        &mut self,
-        actual: String,
-        exit: u8,
-        verdict: Verdict,
-        file_check: Option<FileCheck>,
-    ) -> Result<(), &'static str> {
+    pub fn record(&mut self, submitted: String, outcome: Outcome) -> Result<(), Error> {
+        let Outcome {
+            exit,
+            verdict,
+            file_check,
+        } = outcome;
         let intended = self.ready()?.clone();
-        if actual.trim().is_empty() || actual.len() > 65536 {
-            return Err("invalid submission");
+        if submitted.trim().is_empty() || submitted.len() > 65536 {
+            return Err(Error::InvalidSubmission);
         }
         if exit != 0 && matches!(verdict, Verdict::Confirmed(_) | Verdict::ExitZero) {
-            return Err("failed execution cannot have a successful verdict");
+            return Err(Error::ContradictoryOutcome);
         }
         let id = ReceiptIndex(self.receipts.len());
         self.prior = None;
@@ -339,7 +327,7 @@ impl Task {
             revision: self.revision,
             step: self.current,
             intended,
-            submitted: actual,
+            submitted,
             exit,
             verdict,
             file_check,

@@ -98,7 +98,38 @@ pub struct Receipt {
     pub file_check: Option<FileCheck>,
 }
 
-/// Outcome of a local comparison scoped to one receipt.
+/// What the host observed when a submitted command returned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    /// Process exit status.
+    pub exit: u8,
+    /// Result of an automatic host check.
+    pub verdict: Verdict,
+    /// Filesystem comparison behind the verdict, if any.
+    pub file_check: Option<FileCheck>,
+}
+
+impl Outcome {
+    /// An exit status without any check. It proves nothing by itself.
+    pub const fn exited(exit: u8) -> Self {
+        Self {
+            exit,
+            verdict: Verdict::Unverified,
+            file_check: None,
+        }
+    }
+}
+
+/// Current steps counted by the strength of their proof.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProofCounts {
+    /// Steps confirmed by a declarative or manual check.
+    pub verified: usize,
+    /// Steps whose only check was exit status 0.
+    pub exit_only: usize,
+}
+
+/// Result of a local comparison scoped to one receipt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum FileCheck {
     /// Text matched the requested value.
@@ -145,4 +176,33 @@ pub enum State {
     Completed,
     /// All current steps have confirmed successful checks.
     Verified,
+}
+
+impl State {
+    /// Stable name used in bounded model context.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "Ready",
+            Self::Paused => "Paused",
+            Self::Failed => "Failed",
+            Self::AwaitingVerification => "AwaitingVerification",
+            Self::Completed => "Completed",
+            Self::Verified => "Verified",
+        }
+    }
+}
+
+#[test]
+fn state_names_are_a_wire_contract() {
+    use State::*;
+    for state in [
+        Ready,
+        Paused,
+        Failed,
+        AwaitingVerification,
+        Completed,
+        Verified,
+    ] {
+        assert_eq!(state.as_str(), format!("{state:?}"));
+    }
 }

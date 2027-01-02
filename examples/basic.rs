@@ -1,7 +1,7 @@
 //! Minimal standalone use of bd-praxis.
-use bd_praxis::{Check, Step, Task, Verdict};
+use bd_praxis::{Check, Error, Outcome, Step, Task, Verdict};
 
-fn main() -> Result<(), &'static str> {
+fn main() -> Result<(), Error> {
     let step = Step {
         title: "Inspect".into(),
         command: "pwd".into(),
@@ -13,7 +13,7 @@ fn main() -> Result<(), &'static str> {
     let mut task = Task::new("Check the workspace", vec![step])?;
 
     // Simulate a host reporting a result and a separate observation.
-    task.record("pwd".into(), 0)?;
+    task.record("pwd".into(), Outcome::exited(0))?;
     assert_eq!(task.unresolved().count(), 1);
     task.attest(1, Verdict::Confirmed("Observed /work".into()))?;
     assert_eq!(task.unresolved().count(), 0);

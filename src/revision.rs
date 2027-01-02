@@ -1,13 +1,13 @@
 //! One reversible pending suffix. Reopening retires dependent proof without
 //! changing the historical receipts or pretending to undo shell effects.
-use super::{PriorWork, Step, Task, validate};
+use super::{Error, PriorWork, Step, Task, validate};
 
 impl Task {
     /// Replace the pending suffix only after validating all new steps.
-    pub fn revise(&mut self, mut next: Vec<Step>) -> Result<(), &'static str> {
+    pub fn revise(&mut self, mut next: Vec<Step>) -> Result<(), Error> {
         validate(&mut next)?;
         if self.current + next.len() > 128 {
-            return Err("task step limit reached");
+            return Err(Error::StepLimit);
         }
         self.prior = Some(PriorWork {
             steps: self.steps.split_off(self.current),
@@ -25,8 +25,8 @@ impl Task {
 
     /// Restore the last replaced suffix only. Rules, notes, pause state and
     /// confirmation decisions made since the revision remain authoritative.
-    pub fn undo_revision(&mut self) -> Result<(), &'static str> {
-        let prior = self.prior.take().ok_or("no reversible plan revision")?;
+    pub fn undo_revision(&mut self) -> Result<(), Error> {
+        let prior = self.prior.take().ok_or(Error::NothingToUndo)?;
         self.steps.truncate(self.current);
         self.steps.extend(prior.steps);
         self.active_failure = prior.failure;
@@ -34,26 +34,26 @@ impl Task {
         Ok(())
     }
 
-    /// Reopen a skipped or completed step and its dependents. Shell effects
+    /// Reopen a skipped or completed zero-based step and its dependents. Shell effects
     /// cannot be rolled back. Keep old receipts for audit, but remove their
     /// authority to verify any reopened step.
-    pub fn reopen(&mut self, number: usize) -> Result<(), &'static str> {
-        if number == 0 || number > self.current {
-            return Err("choose an already executed or skipped step");
+    pub fn reopen(&mut self, step: usize) -> Result<(), Error> {
+        if step >= self.current {
+            return Err(Error::NotReopenable);
         }
         self.prior = None;
         self.active_failure = None;
-        self.current = number - 1;
+        self.current = step;
         self.completed.truncate(self.current);
         self.revision += 1;
         Ok(())
     }
 
     /// Append one valid step and retire any outstanding revision undo.
-    pub fn append(&mut self, mut step: Step) -> Result<(), &'static str> {
+    pub fn append(&mut self, mut step: Step) -> Result<(), Error> {
         step.normalize()?;
         if self.steps.len() >= 128 {
-            return Err("task step limit reached");
+            return Err(Error::StepLimit);
         }
         self.prior = None;
         self.steps.push(step);
